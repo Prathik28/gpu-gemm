@@ -123,8 +123,10 @@ function makeInputs(n) {
 function verify(name, inp, c, n) {
   const r = rng(7);
   let worst = 0;
-  for (let s = 0; s < 300; s++) {
-    const i = Math.floor(r() * n), j = Math.floor(r() * n);
+  // Small matrices are checked in full; larger ones by sampling.
+  const all = n <= 128;
+  for (let s = 0; s < (all ? n * n : 300); s++) {
+    const i = all ? Math.floor(s / n) : Math.floor(r() * n), j = all ? s % n : Math.floor(r() * n);
     let ref = 0;
     if (name.startsWith('int8')) {
       for (let k = 0; k < n; k++) ref += inp.ai[i * n + k] * inp.bi[k * n + j];

@@ -1,4 +1,4 @@
-// Single-precision matrix multiply C = A*B (row-major, N x N): CPU baseline and three CUDA kernels.
+// Single-precision matrix multiply C = A*B (row-major, N x N): CPU baseline, CUDA kernels and cuBLAS.
 // Build: nvcc -O3 -std=c++17 -Xcompiler -pthread gemm.cu -lcublas -o gemm
 // Run:   ./gemm [N ...]        (N must be a multiple of 64; default 512 1024 2048 4096)
 #include <cublas_v2.h>
@@ -110,6 +110,57 @@ __global__ void gemm_int8(const signed char* A, const signed char* B, int* C, in
         for (int c = 0; c < 4; ++c) C[(row + ty * 4 + r) * n + col + tx * 4 + c] = acc[r][c];
 }
 
+// The tiled kernel with the two changes switchable one at a time.
+//   VEC_LOAD:   fill shared memory with 128-bit global loads instead of one float at a time.
+//   TRANSPOSED: keep A column-major in shared memory and multiply with float4 reads.
+template <bool VEC_LOAD, bool TRANSPOSED>
+__global__ void gemm_variant(const float* A, const float* B, float* C, int n) {
+    __shared__ float4 As4[TILE][TILE / 4], Bs4[TILE][TILE / 4];
+    float* As = reinterpret_cast<float*>(As4);   // As[i][k], or As[k][i] when TRANSPOSED
+    float* Bs = reinterpret_cast<float*>(Bs4);   // Bs[k][j]
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int row = blockIdx.y * TILE, col = blockIdx.x * TILE;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < n; k0 += TILE) {
+        for (int i = ty; i < TILE; i += 16) {
+            if constexpr (VEC_LOAD) {
+                const float4 a = reinterpret_cast<const float4*>(A + (row + i) * n + k0)[tx];
+                const float av[4] = {a.x, a.y, a.z, a.w};
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int k = tx * 4 + e;
+                    As[TRANSPOSED ? k * TILE + i : i * TILE + k] = av[e];
+                }
+                Bs4[i][tx] = reinterpret_cast<const float4*>(B + (k0 + i) * n + col)[tx];
+            } else {
+                for (int j = tx; j < TILE; j += 16) {
+                    As[TRANSPOSED ? j * TILE + i : i * TILE + j] = A[(row + i) * n + k0 + j];
+                    Bs[i * TILE + j] = B[(k0 + i) * n + col + j];
+                }
+            }
+        }
+        __syncthreads();
+        for (int k = 0; k < TILE; ++k) {
+            if constexpr (TRANSPOSED) {
+                const float4 a = As4[k][ty], b = Bs4[k][tx];
+                const float av[4] = {a.x, a.y, a.z, a.w};
+                const float bv[4] = {b.x, b.y, b.z, b.w};
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) acc[r][c] += av[r] * bv[c];
+            } else {
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] += As[(ty * 4 + r) * TILE + k] * Bs[k * TILE + tx * 4 + c];
+            }
+        }
+        __syncthreads();
+    }
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) C[(row + ty * 4 + r) * n + col + tx * 4 + c] = acc[r][c];
+}
+
 // Cache-friendly (i-k-j) multi-threaded CPU baseline.
 static void gemm_cpu(const float* A, const float* B, float* C, int n) {
     unsigned t = std::max(1u, std::thread::hardware_concurrency());
@@ -198,6 +249,7 @@ int main(int argc, char** argv) {
         run("naive", gemm_naive, dim3(16, 16), 16);
         run("tiled", gemm_tiled, dim3(16, 16), TILE);
         run("tiled_vec4", gemm_tiled_vec, dim3(16, 16), TILE);
+        run("tiled_vload", gemm_variant<true, false>, dim3(16, 16), TILE);   // best variant, see experiments.cu
 
         // cuBLAS is column-major, so row-major C = A*B is its C = B*A with the same buffers.
         {

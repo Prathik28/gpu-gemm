@@ -1,20 +1,40 @@
-name: Deploy demo
+name: Test and deploy
 on:
   push:
     branches: [main]
+  pull_request:
 permissions:
   contents: read
-  pages: write
-  id-token: write
 jobs:
-  deploy:
+  shaders:
+    name: WebGPU and GLSL correctness (software GPU)
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: SOFTWARE=1 node test/run.mjs
+  cuda:
+    name: CUDA build
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: nvcc -O3 -std=c++17 -Xcompiler -pthread cuda/gemm.cu -lcublas -o /tmp/gemm
+      - run: nvcc -O3 -std=c++17 -Xcompiler -pthread cuda/experiments.cu -lcublas -lnvidia-ml -o /tmp/experiments
+  deploy:
+    needs: [shaders, cuda]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - run: node --check web/gemm.js && node --check web/gemm_webgl.js
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web

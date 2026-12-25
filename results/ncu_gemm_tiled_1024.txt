@@ -1,0 +1,7 @@
+gemm_tiled, N=1024, ncu on a Tesla T4 (selected lines; profiling lowers the SM clock)
+SM Frequency MHz 584.98
+Memory Throughput % 46.30
+DRAM Throughput % 11.53
+L1/TEX Cache Throughput % 92.61
+L2 Cache Throughput % 10.41
+Compute (SM) Throughput % 46.20
