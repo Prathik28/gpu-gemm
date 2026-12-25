@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU matrix multiply benchmark (WebGPU)</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 760px; margin: 32px auto; padding: 0 16px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 16px; }
+  th, td { border-bottom: 1px solid #ccc; padding: 4px 8px; text-align: right; }
+  th:nth-child(2), td:nth-child(2) { text-align: left; }
+</style>
+<h1>Matrix multiply on your GPU</h1>
+<p>Runs a JavaScript CPU baseline and four WGSL compute shaders, then checks 300 random output elements.
+  "check" is the worst relative error (float) or the number of wrong elements (INT8).</p>
+<button id="go">Run benchmark</button> <span id="status"></span>
+<table><thead><tr><th>N</th><th>kernel</th><th>ms</th><th>GFLOPS / GOPS</th><th>check</th></tr></thead><tbody></tbody></table>
+<script src="gemm.js"></script>
+<script>
+  const status = document.getElementById('status');
+  window.run = async (sizes = [512, 1024, 2048]) => {
+    const body = document.querySelector('tbody');
+    body.innerHTML = '';
+    status.textContent = 'running...';
+    try {
+      const r = await benchmark(sizes, (row) => {
+        body.insertAdjacentHTML('beforeend', `<tr><td>${row.n}</td><td>${row.kernel}</td><td>${row.ms}</td><td>${row.gops}</td><td>${row.check.toExponential(1)}</td></tr>`);
+      });
+      status.textContent = `done on ${r.adapter} (${r.timer})`;
+      return (window.results = r);
+    } catch (e) { status.textContent = e.message; window.results = { error: e.message }; return window.results; }
+  };
+  document.getElementById('go').onclick = () => window.run();
+</script>
