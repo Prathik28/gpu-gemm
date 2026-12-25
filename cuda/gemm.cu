@@ -1,6 +1,7 @@
 // Single-precision matrix multiply C = A*B (row-major, N x N): CPU baseline and three CUDA kernels.
-// Build: nvcc -O3 -std=c++17 -Xcompiler -pthread gemm.cu -o gemm
+// Build: nvcc -O3 -std=c++17 -Xcompiler -pthread gemm.cu -lcublas -o gemm
 // Run:   ./gemm [N ...]        (N must be a multiple of 64; default 512 1024 2048 4096)
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <chrono>
@@ -84,6 +85,29 @@ __global__ void gemm_tiled_vec(const float* A, const float* B, float* C, int n) 
     }
     for (int r = 0; r < 4; ++r)
         reinterpret_cast<float4*>(C + (row + ty * 4 + r) * n + col)[tx] = acc[r];
+}
+
+// 4. INT8 inputs, exact INT32 result, same shared-memory tiling.
+__global__ void gemm_int8(const signed char* A, const signed char* B, int* C, int n) {
+    __shared__ signed char As[TILE][TILE], Bs[TILE][TILE];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int row = blockIdx.y * TILE, col = blockIdx.x * TILE;
+    int acc[4][4] = {};
+    for (int k0 = 0; k0 < n; k0 += TILE) {
+        for (int i = ty; i < TILE; i += 16)
+            for (int j = tx; j < TILE; j += 16) {
+                As[i][j] = A[(row + i) * n + k0 + j];
+                Bs[i][j] = B[(k0 + i) * n + col + j];
+            }
+        __syncthreads();
+        for (int k = 0; k < TILE; ++k)
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    acc[r][c] += As[ty * 4 + r][k] * Bs[k][tx * 4 + c];
+        __syncthreads();
+    }
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) C[(row + ty * 4 + r) * n + col + tx * 4 + c] = acc[r][c];
 }
 
 // Cache-friendly (i-k-j) multi-threaded CPU baseline.
@@ -174,6 +198,60 @@ int main(int argc, char** argv) {
         run("naive", gemm_naive, dim3(16, 16), 16);
         run("tiled", gemm_tiled, dim3(16, 16), TILE);
         run("tiled_vec4", gemm_tiled_vec, dim3(16, 16), TILE);
+
+        // cuBLAS is column-major, so row-major C = A*B is its C = B*A with the same buffers.
+        {
+            cublasHandle_t h;
+            if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return 1; }
+            const float one = 1.f, zero = 0.f;
+            std::vector<float> times;
+            for (int r = 0; r < 6; ++r) {
+                CHECK(cudaEventRecord(start));
+                if (cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &one, dB, n, dA, n, &zero, dC, n)
+                    != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasSgemm failed\n"); return 1; }
+                CHECK(cudaEventRecord(stop));
+                CHECK(cudaEventSynchronize(stop));
+                float ms; CHECK(cudaEventElapsedTime(&ms, start, stop));
+                if (r) times.push_back(ms);
+            }
+            std::sort(times.begin(), times.end());
+            CHECK(cudaMemcpy(C.data(), dC, bytes, cudaMemcpyDeviceToHost));
+            report("cublas", times[times.size() / 2]);
+            cublasDestroy(h);
+        }
+
+        // INT8: the "error" column is the number of wrong elements among 500 samples.
+        {
+            std::vector<signed char> a(len), b(len);
+            std::vector<int> c(len);
+            for (size_t i = 0; i < len; ++i) { a[i] = (int)(rng() % 255) - 127; b[i] = (int)(rng() % 255) - 127; }
+            signed char *ia, *ib; int* ic;
+            CHECK(cudaMalloc(&ia, len)); CHECK(cudaMalloc(&ib, len)); CHECK(cudaMalloc(&ic, len * sizeof(int)));
+            CHECK(cudaMemcpy(ia, a.data(), len, cudaMemcpyHostToDevice));
+            CHECK(cudaMemcpy(ib, b.data(), len, cudaMemcpyHostToDevice));
+            std::vector<float> times;
+            for (int r = 0; r < 6; ++r) {
+                CHECK(cudaEventRecord(start));
+                gemm_int8<<<dim3(n / TILE, n / TILE), dim3(16, 16)>>>(ia, ib, ic, n);
+                CHECK(cudaEventRecord(stop));
+                CHECK(cudaEventSynchronize(stop));
+                float ms; CHECK(cudaEventElapsedTime(&ms, start, stop));
+                if (r) times.push_back(ms);
+            }
+            std::sort(times.begin(), times.end());
+            CHECK(cudaMemcpy(c.data(), ic, len * sizeof(int), cudaMemcpyDeviceToHost));
+            std::mt19937 pick(7);
+            int wrong = 0;
+            for (int s = 0; s < 500; ++s) {
+                int i = pick() % n, j = pick() % n, ref = 0;
+                for (int k = 0; k < n; ++k) ref += a[(size_t)i * n + k] * b[(size_t)k * n + j];
+                wrong += c[(size_t)i * n + j] != ref;
+            }
+            ok = ok && wrong == 0;
+            double ms = times[times.size() / 2];
+            std::printf("%d,int8_tiled,%.3f,%.1f,%d\n", n, ms, 2.0 * n * n * n / (ms * 1e6), wrong);
+            CHECK(cudaFree(ia)); CHECK(cudaFree(ib)); CHECK(cudaFree(ic));
+        }
 
         CHECK(cudaEventDestroy(start)); CHECK(cudaEventDestroy(stop));
         CHECK(cudaFree(dA)); CHECK(cudaFree(dB)); CHECK(cudaFree(dC));

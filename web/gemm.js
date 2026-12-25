@@ -74,10 +74,29 @@ fn main(@builtin(global_invocation_id) g : vec3u) {
   }
   C[g.y * n + g.x] = s;
 }`,
+
+  // INT8 with the same idea as block4x4: one invocation computes a 4x4 patch of C.
+  int8_block: head(['u32', 'u32', 'vec4i']) + `
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) g : vec3u) {
+  let n = p.n; let q = n / 4u; let i = g.y * 4u; let j = g.x * 4u;
+  var c0 = vec4i(); var c1 = vec4i(); var c2 = vec4i(); var c3 = vec4i();
+  for (var k = 0u; k < q; k++) {
+    let a0 = unpack4xI8(A[i * q + k]);        let a1 = unpack4xI8(A[(i + 1u) * q + k]);
+    let a2 = unpack4xI8(A[(i + 2u) * q + k]); let a3 = unpack4xI8(A[(i + 3u) * q + k]);
+    let b0 = unpack4xI8(B[j * q + k]);        let b1 = unpack4xI8(B[(j + 1u) * q + k]);
+    let b2 = unpack4xI8(B[(j + 2u) * q + k]); let b3 = unpack4xI8(B[(j + 3u) * q + k]);
+    c0 += vec4i(dot(a0, b0), dot(a0, b1), dot(a0, b2), dot(a0, b3));
+    c1 += vec4i(dot(a1, b0), dot(a1, b1), dot(a1, b2), dot(a1, b3));
+    c2 += vec4i(dot(a2, b0), dot(a2, b1), dot(a2, b2), dot(a2, b3));
+    c3 += vec4i(dot(a3, b0), dot(a3, b1), dot(a3, b2), dot(a3, b3));
+  }
+  C[i * q + g.x] = c0; C[(i + 1u) * q + g.x] = c1; C[(i + 2u) * q + g.x] = c2; C[(i + 3u) * q + g.x] = c3;
+}`,
 };
 
 // Output elements covered by one workgroup, per side.
-const SPAN = { naive: 8, block4x4: 32, tiled: 32, int8: 8 };
+const SPAN = { naive: 8, block4x4: 32, tiled: 32, int8: 8, int8_block: 32 };
 
 function rng(seed) {
   return () => {
@@ -107,7 +126,7 @@ function verify(name, inp, c, n) {
   for (let s = 0; s < 300; s++) {
     const i = Math.floor(r() * n), j = Math.floor(r() * n);
     let ref = 0;
-    if (name === 'int8') {
+    if (name.startsWith('int8')) {
       for (let k = 0; k < n; k++) ref += inp.ai[i * n + k] * inp.bi[k * n + j];
       if (c[i * n + j] !== ref) worst += 1;
     } else {
@@ -137,8 +156,8 @@ async function runKernel(device, timed, name, n, inp) {
     device.queue.writeBuffer(buf, 0, data);
     return buf;
   };
-  const A = upload(name === 'int8' ? inp.ai : inp.a);
-  const B = upload(name === 'int8' ? inp.biT : inp.b);
+  const A = upload(name.startsWith('int8') ? inp.ai : inp.a);
+  const B = upload(name.startsWith('int8') ? inp.biT : inp.b);
   const C = device.createBuffer({ size: bytes, usage: S.STORAGE | S.COPY_SRC });
   const U = device.createBuffer({ size: 16, usage: S.UNIFORM | S.COPY_DST });
   device.queue.writeBuffer(U, 0, new Uint32Array([n, 0, 0, 0]));
@@ -188,7 +207,7 @@ async function runKernel(device, timed, name, n, inp) {
   device.queue.submit([enc.finish()]);
   await read.mapAsync(GPUMapMode.READ);
   const copy = read.getMappedRange().slice(0);
-  const out = name === 'int8' ? new Int32Array(copy) : new Float32Array(copy);
+  const out = name.startsWith('int8') ? new Int32Array(copy) : new Float32Array(copy);
   read.unmap();
   [A, B, C, U, read].forEach((x) => x.destroy());
   times.sort((x, y) => x - y);
